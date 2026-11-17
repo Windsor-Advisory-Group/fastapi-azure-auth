@@ -6,7 +6,7 @@ permissions:
 
 jobs:
   linting:
-    runs-on: ubuntu-latest
+    runs-on: windsor-dev-runner
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-python@v6
@@ -21,7 +21,7 @@ jobs:
         run: uv sync --locked --all-extras --dev
       - run: uv run pre-commit run --all-files
   test:
-    runs-on: ubuntu-latest
+    runs-on: windsor-dev-runner
     strategy:
       fail-fast: false
       matrix:
