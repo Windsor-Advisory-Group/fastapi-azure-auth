@@ -1,0 +1,66 @@
+name: Dependabot auto-merge
+
+# Approves Dependabot PRs and turns on native auto-merge (squash) using a
+# dedicated GitHub App identity. GitHub then merges once the ruleset's required
+# status checks pass. Only patch/minor updates and Docker digest refreshes
+# qualify; any major bump (or a group containing one) is left for manual review.
+#
+# The app's credentials are Dependabot secrets only (never Actions secrets), so
+# only Dependabot-triggered runs can use them. Merges made by the app, unlike
+# GITHUB_TOKEN, trigger the push-to-main deploy workflows.
+
+on:
+  pull_request:
+    types: [opened, reopened, synchronize, ready_for_review]
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  auto-merge:
+    name: auto-merge
+    if: github.actor == 'dependabot[bot]' && github.event.pull_request.draft == false
+    runs-on: ubuntu-latest
+    steps:
+      - name: Dependabot metadata
+        id: meta
+        uses: dependabot/fetch-metadata@25dd0e34f4fe68f24cc83900b1fe3fe149efef98 # v3.1.0
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Check update types
+        id: gate
+        env:
+          DEPS: ${{ steps.meta.outputs.updated-dependencies-json }}
+        run: |
+          eligible=$(echo "$DEPS" | jq -r 'length > 0 and all(.[];
+            .updateType == "version-update:semver-patch"
+            or .updateType == "version-update:semver-minor"
+            or ((.updateType == null or .updateType == "") and .packageEcosystem == "docker"))')
+          echo "eligible=$eligible" >> "$GITHUB_OUTPUT"
+          echo "Auto-merge eligible: $eligible"
+
+      - name: Create app token
+        id: app-token
+        if: steps.gate.outputs.eligible == 'true'
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ secrets.DEPENDABOT_MERGE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.DEPENDABOT_MERGE_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+
+      - name: Approve
+        if: steps.gate.outputs.eligible == 'true'
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+        run: gh pr review --approve "$PR_URL"
+
+      - name: Enable auto-merge (squash)
+        if: steps.gate.outputs.eligible == 'true'
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+        run: gh pr merge --auto --squash "$PR_URL"
