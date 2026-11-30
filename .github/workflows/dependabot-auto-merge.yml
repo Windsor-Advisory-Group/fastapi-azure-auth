@@ -5,9 +5,18 @@ name: Dependabot auto-merge
 # status checks pass. Only patch/minor updates and Docker digest refreshes
 # qualify; any major bump (or a group containing one) is left for manual review.
 #
+# The approval and auto-merge are bound to the exact head SHA that was verified
+# (every commit on the PR must be a verified Dependabot-authored commit). Any
+# push by someone else disables auto-merge and dismisses bot approvals. The
+# ruleset should also dismiss stale approvals on new pushes (defense in depth).
+#
 # The app's credentials are Dependabot secrets only (never Actions secrets), so
 # only Dependabot-triggered runs can use them. Merges made by the app, unlike
 # GITHUB_TOKEN, trigger the push-to-main deploy workflows.
+
+concurrency:
+  group: dependabot-auto-merge-${{ github.event.pull_request.number }}
+  cancel-in-progress: false
 
 on:
   pull_request:
@@ -18,6 +27,36 @@ permissions:
   pull-requests: read
 
 jobs:
+  revoke-on-foreign-push:
+    # A non-Dependabot update to a Dependabot PR must not ride on an earlier
+    # approval/armed auto-merge. Disable auto-merge and dismiss bot approvals.
+    name: revoke-on-foreign-push
+    if: >-
+      github.event.action == 'synchronize' &&
+      github.actor != 'dependabot[bot]' &&
+      startsWith(github.event.pull_request.head.ref, 'dependabot/') &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: write
+    steps:
+      - name: Disable auto-merge and dismiss bot approvals
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          armed=$(gh api "repos/$REPO/pulls/$PR_NUMBER" --jq '.auto_merge != null')
+          if [ "$armed" = "true" ]; then
+            gh pr merge --disable-auto "$PR_NUMBER" --repo "$REPO"
+          fi
+          gh api --paginate "repos/$REPO/pulls/$PR_NUMBER/reviews" \
+            --jq '.[] | select(.state == "APPROVED" and .user.type == "Bot") | .id' |
+          while read -r id; do
+            gh api -X PUT "repos/$REPO/pulls/$PR_NUMBER/reviews/$id/dismissals" \
+              -f message="Head changed by a non-Dependabot push; approval revoked." -f event=DISMISS
+          done
+
   auto-merge:
     name: auto-merge
     if: github.actor == 'dependabot[bot]' && github.event.pull_request.draft == false
@@ -29,12 +68,31 @@ jobs:
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Verify every commit is Dependabot's
+        id: commits
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          trusted=$(gh api --paginate "repos/$REPO/pulls/$PR_NUMBER/commits" --jq '.[]' | jq -s -r --arg head "$HEAD_SHA" '
+            length > 0
+            and .[-1].sha == $head
+            and all(.[];
+              .author.login == "dependabot[bot]"
+              and (.committer.login == "web-flow" or .committer.login == "dependabot[bot]")
+              and .commit.verification.verified == true)')
+          echo "trusted=$trusted" >> "$GITHUB_OUTPUT"
+          echo "All commits Dependabot-authored and verified: $trusted"
+
       - name: Check update types
         id: gate
         env:
           DEPS: ${{ steps.meta.outputs.updated-dependencies-json }}
+          TRUSTED: ${{ steps.commits.outputs.trusted }}
         run: |
-          eligible=$(echo "$DEPS" | jq -r 'length > 0 and all(.[];
+          eligible=$(echo "$DEPS" | jq -r --arg trusted "$TRUSTED" '$trusted == "true" and length > 0 and all(.[];
             .updateType == "version-update:semver-patch"
             or .updateType == "version-update:semver-minor"
             or ((.updateType == null or .updateType == "") and .packageEcosystem == "docker"))')
@@ -55,12 +113,25 @@ jobs:
         if: steps.gate.outputs.eligible == 'true'
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
-          PR_URL: ${{ github.event.pull_request.html_url }}
-        run: gh pr review --approve "$PR_URL"
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          gh api -X POST "repos/$REPO/pulls/$PR_NUMBER/reviews" \
+            -f commit_id="$HEAD_SHA" -f event=APPROVE
 
       - name: Enable auto-merge (squash)
         if: steps.gate.outputs.eligible == 'true'
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
           PR_URL: ${{ github.event.pull_request.html_url }}
-        run: gh pr merge --auto --squash "$PR_URL"
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          current=$(gh api "repos/$REPO/pulls/$PR_NUMBER" --jq '.head.sha')
+          if [ "$current" != "$HEAD_SHA" ]; then
+            echo "Head moved since verification; not arming auto-merge."
+            exit 1
+          fi
+          gh pr merge --auto --squash --match-head-commit "$HEAD_SHA" "$PR_URL"
