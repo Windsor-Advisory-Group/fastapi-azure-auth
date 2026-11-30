@@ -1,0 +1,144 @@
+name: Dependabot auto-merge (arm)
+
+# Approves Dependabot PRs and turns on native auto-merge (squash) using a
+# dedicated GitHub App identity. GitHub then merges once the ruleset's required
+# status checks pass. Only patch/minor updates and Docker digest refreshes
+# qualify; any major bump (or a group containing one) is left for manual review.
+#
+# SECURITY: the app's private key must only be reachable by workflow code from
+# `main`. A `pull_request` run takes its workflow file from the PR merge commit
+# (or an attacker-chosen base branch), so it must never see the key. This
+# workflow therefore triggers via `workflow_run`, which always executes the
+# default-branch copy of this file, and its job uses the `dependabot-merge`
+# environment, which holds the app credentials as environment secrets and is
+# restricted to the `main` branch (deployment branch policy). Do NOT move the
+# credentials to repository-wide Actions or Dependabot secrets.
+#
+# The trigger is the "Dependabot auto-merge" (revoke) workflow, which exists
+# under that name in every repo, so this file is identical everywhere and does
+# not depend on a repo's CI workflow names. Arming auto-merge early is safe: the
+# ruleset's required checks still gate the actual merge.
+#
+# Everything about the PR is re-derived from the API here; nothing from the
+# triggering run's payload is trusted beyond the PR number and head SHA, and
+# both are re-checked.
+
+on:
+  workflow_run:
+    workflows: ["Dependabot auto-merge"]
+    types: [completed]
+
+permissions:
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: dependabot-auto-merge-arm-${{ github.event.workflow_run.head_sha }}
+  cancel-in-progress: false
+
+jobs:
+  auto-merge:
+    name: auto-merge
+    if: >-
+      (github.event.workflow_run.conclusion == 'success' || github.event.workflow_run.conclusion == 'skipped') &&
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.triggering_actor.login == 'dependabot[bot]' &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      startsWith(github.event.workflow_run.head_branch, 'dependabot/')
+    runs-on: ubuntu-latest
+    environment: dependabot-merge
+    steps:
+      - name: Resolve and verify the pull request
+        id: pr
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          # Only open PRs into the default branch whose head is this same-repo
+          # Dependabot branch at exactly the SHA that was built.
+          number=$(gh api --paginate "repos/$REPO/pulls?state=open&base=$DEFAULT_BRANCH" --jq '.[]' |
+            jq -r --arg sha "$HEAD_SHA" --arg ref "$HEAD_BRANCH" --arg repo "$REPO" '
+              select(.head.sha == $sha and .head.ref == $ref and .head.repo.full_name == $repo and .draft == false) | .number')
+          if [ -z "$number" ] || [ "$(echo "$number" | wc -l)" -ne 1 ]; then
+            echo "No single eligible open PR into $DEFAULT_BRANCH for $HEAD_BRANCH@$HEAD_SHA; nothing to do."
+            echo "number=" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "number=$number" >> "$GITHUB_OUTPUT"
+
+          # Every commit must be a verified Dependabot-authored commit, and the
+          # last one must be the built head.
+          gh api --paginate "repos/$REPO/pulls/$number/commits" --jq '.[]' | jq -s '.' > commits.json
+          trusted=$(jq -r --arg head "$HEAD_SHA" '
+            length > 0
+            and .[-1].sha == $head
+            and all(.[];
+              .author.login == "dependabot[bot]"
+              and (.committer.login == "web-flow" or .committer.login == "dependabot[bot]")
+              and .commit.verification.verified == true)' commits.json)
+          echo "All commits Dependabot-authored and verified: $trusted"
+
+          # Update types come from the verified Dependabot commit trailers.
+          eligible=$(BRANCH="$HEAD_BRANCH" TRUSTED="$trusted" python3 - <<'PY'
+          import json, os, re
+          if os.environ["TRUSTED"] != "true":
+              print("false"); raise SystemExit
+          docker = os.environ["BRANCH"].startswith("dependabot/docker/")
+          ok = True; seen = 0
+          for c in json.load(open("commits.json")):
+              msg = c["commit"]["message"]
+              m = re.search(r"^updated-dependencies:\n(.*?)(?:^\.\.\.|\Z)", msg, re.S | re.M)
+              if not m:
+                  ok = False; break
+              for entry in re.split(r"^- ", m.group(1), flags=re.M)[1:]:
+                  seen += 1
+                  t = re.search(r"update-type:\s*(\S+)", entry)
+                  if t:
+                      ok &= t.group(1) in ("version-update:semver-patch", "version-update:semver-minor")
+                  else:
+                      ok &= docker
+          print("true" if ok and seen > 0 else "false")
+          PY
+          )
+          echo "eligible=$eligible" >> "$GITHUB_OUTPUT"
+          echo "Auto-merge eligible: $eligible"
+
+      - name: Create app token
+        id: app-token
+        if: steps.pr.outputs.number != '' && steps.pr.outputs.eligible == 'true'
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ secrets.DEPENDABOT_MERGE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.DEPENDABOT_MERGE_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+
+      - name: Approve
+        if: steps.app-token.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ steps.pr.outputs.number }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          gh api -X POST "repos/$REPO/pulls/$PR_NUMBER/reviews" \
+            -f commit_id="$HEAD_SHA" -f event=APPROVE
+
+      - name: Enable auto-merge (squash)
+        if: steps.app-token.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ steps.pr.outputs.number }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          current=$(gh api "repos/$REPO/pulls/$PR_NUMBER" --jq '.head.sha')
+          if [ "$current" != "$HEAD_SHA" ]; then
+            echo "Head moved since verification; not arming auto-merge."
+            exit 1
+          fi
+          gh pr merge --auto --squash --match-head-commit "$HEAD_SHA" --repo "$REPO" "$PR_NUMBER"
